@@ -209,6 +209,9 @@ class Evidence(TypedDict):
     schema: str
     video: Video
     regions: list[Region]
+    # [t_ms, [box, ...]] each time the live video areas on the shared screen change (a meeting window on top of it);
+    # their text and events are left out
+    live: NotRequired[list[list]]
     speech: Speech
     screens: list[Screen]
     events: list[Event]

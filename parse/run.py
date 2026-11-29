@@ -41,7 +41,7 @@ from vrp.timeline import crops, render_html, render_md
 
 OUT = Path(__file__).resolve().parents[1] / "out"
 FILES = {"speech": "10-speech.json", "screens": "30-screens.json", "motion": "50-motion.json", "events": "60-events.json", "links": "70-links.json", "speakers": "80-speakers.json", "voices": "85-voices.json", "slides": "90-slides.json", "checks": "95-checks.json"}
-VERSIONS = {"speech": 2, "screens": 11, "motion": 2, "events": 33, "links": 4, "speakers": 2, "voices": 2, "slides": 2, "checks": 5}
+VERSIONS = {"speech": 2, "screens": 13, "motion": 2, "events": 33, "links": 4, "speakers": 2, "voices": 2, "slides": 2, "checks": 5}
 
 
 def sha(path: Path) -> str:
@@ -160,6 +160,7 @@ def run(key: str, variant: str | None, force: set[str], no_speech: bool = False,
         region = meta["regions"]["screen"]
         ev_pass.setup(work, meta, track)
         texts = screen_pass.ocr_all([s["frame"] for s in segs], lang, region)
+        texts = [[t for t in tx if not screen_pass.in_live(t["bbox"], t["text"], screen_pass.live_boxes(meta["live"], s["key_ms"]))] for s, tx in zip(segs, texts)]
         raw = [
             {"id": f"s{i + 1:03d}", "start_ms": s["start_ms"], "end_ms": s["end_ms"], "frame": Path(s["frame"]).relative_to(work).as_posix(), "texts": tx}
             for i, (s, tx) in enumerate(zip(segs, texts))
@@ -186,6 +187,8 @@ def run(key: str, variant: str | None, force: set[str], no_speech: bool = False,
         screen_events = ev_pass.jumps(ev_pass.drop_flickering(screen_events, flickers))
         motion_events = ev_pass.motion_events(mo, sc["screens"], screen_events) + ev_pass.transient_events(mo, lang)
         out = sorted(screen_events + cursor_events + motion_events + flickers, key=lambda e: (e["t_ms"], e["kind"]))
+        live = meta.get("live") or []
+        out = [e for e in out if not (e.get("bbox") and e["kind"] != "click" and screen_pass.in_live(e["bbox"], e.get("text") or "", screen_pass.live_boxes(live, e["t_ms"])))]
         for i, e in enumerate(out):
             e["id"] = f"p{i + 1:03d}"
         return out
@@ -194,8 +197,9 @@ def run(key: str, variant: str | None, force: set[str], no_speech: bool = False,
 
     evidence = {
         "schema": SCHEMA,
-        "video": {"file": video.name, **{k: v for k, v in meta.items() if k != "regions"}},
+        "video": {"file": video.name, **{k: v for k, v in meta.items() if k not in ("regions", "live")}},
         "regions": [{"id": rid, "bbox": box} for rid, box in meta["regions"].items() if box],
+        **({"live": meta["live"]} if meta.get("live") else {}),
         "speech": sp,
         "screens": sc["screens"],
         "events": events,

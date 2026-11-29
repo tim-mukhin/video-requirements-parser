@@ -165,6 +165,35 @@ def input_line(evidence: dict) -> list[str]:
             + ". Clicks are inferred (the cursor stopped, then the screen reacted); keys are not seen."]
 
 
+def live_spans(evidence: dict) -> list[list]:
+    """[start_ms, end_ms, boxes]: runs of live video on the shared screen, gaps under 5 s joined."""
+    spans: list[list] = []
+    track = evidence.get("live") or []
+    for (t, boxes), nxt in zip(track, [*track[1:], [evidence["video"]["duration_ms"], []]]):
+        if not boxes:
+            continue
+        if spans and t - spans[-1][1] < 5000:
+            spans[-1][1], spans[-1][2] = nxt[0], spans[-1][2] + boxes
+        else:
+            spans.append([t, nxt[0], list(boxes)])
+    return spans
+
+
+def regions_line(evidence: dict) -> list[str]:
+    """What part of a meeting recording was read: the shared screen without the tiles, and live video left out of it."""
+    reg = {r["id"]: r["bbox"] for r in evidence.get("regions", [])}
+    if "people" not in reg:
+        return []
+    line = f"Meeting recording: only the shared screen at {reg['screen']} is read; the participant tiles at {reg['people']} are left out."
+    if spans := live_spans(evidence):
+        def around(bs):
+            x0, y0 = min(b[0] for b in bs), min(b[1] for b in bs)
+            return [x0, y0, max(b[0] + b[2] for b in bs) - x0, max(b[1] + b[3] for b in bs) - y0]
+        shown = ", ".join(f"{ts(a)}-{ts(b)} at {around(bs)}" for a, b, bs in spans[:6]) + (f" and {len(spans) - 6} more" if len(spans) > 6 else "")
+        line += f" Live video on the shared screen (a meeting window on top of it) is left out too, with its text and changes: {shown}."
+    return [line]
+
+
 def render_md(evidence: dict, title: str) -> str:
     v = evidence["video"]
     lines = [
@@ -176,6 +205,7 @@ def render_md(evidence: dict, title: str) -> str:
         " \"moment\" is a strip of every frame around a short event, cropped to it and enlarged.",
         *(["The video has no audio track: nothing was said, every fact comes from the screen."] if evidence["speech"].get("no_audio") else []),
         *input_line(evidence),
+        *regions_line(evidence),
         "",
     ]
     if evidence.get("checks"):
@@ -225,83 +255,281 @@ def render_md(evidence: dict, title: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+# The page for a human: the recording cut into blocks of a readable length, what was said on the left and what the
+# screen showed on the right, side by side. Small events (colour, hover, flicker) stay folded inside each block.
+IMPORTANT = {"appear", "text_change", "click", "key", "type", "transient", "scroll", "drag", "window_change"}
+PALETTE = ["#f59e0b", "#38bdf8", "#a78bfa", "#34d399", "#f472b6", "#fb7185", "#facc15", "#2dd4bf"]
+
+
+def clock(ms: int) -> str:
+    return f"{ms // 60000:02d}:{ms // 1000 % 60:02d}"
+
+
+def readable(t: str) -> bool:
+    return len(t) >= 12 and len(t.split()) >= 2 and sum(c.isalpha() for c in t) >= 0.6 * len(t)
+
+
+def common_lines(evidence: dict) -> set[str]:
+    """Lines on more than half of the screen states: a caption or app chrome that stays put says nothing about a block."""
+    states = [s for s in evidence["screens"] if s.get("frame")]
+    seen: dict[str, int] = {}
+    for s in states:
+        for t in {b["text"].strip() for b in s["texts"]}:
+            seen[t] = seen.get(t, 0) + 1
+    return {t for t, n in seen.items() if n > len(states) / 2} if len(states) >= 4 else set()
+
+
+def headline(state: dict | None, common: set[str] = frozenset()) -> str:
+    """The two biggest readable lines of a screen state (headings are set larger), top to bottom."""
+    if not state:
+        return ""
+    good = [b for b in state["texts"] if readable(b["text"].strip())]
+    good = [b for b in good if b["text"].strip() not in common] or good
+    big = sorted(sorted(good, key=lambda b: -b["bbox"][3])[:2], key=lambda b: b["bbox"][1])
+    return " · ".join(b["text"].strip()[:90] for b in big)
+
+
+def blocks(evidence: dict) -> list[dict]:
+    """Cut the recording at screen changes or speech pauses into blocks of 1/40 of its length (4-30 s) up to 4 times that."""
+    dur = evidence["video"]["duration_ms"]
+    lo = min(30000, max(4000, dur // 40))
+    hi = 4 * lo
+    utts = evidence["speech"]["utterances"]
+    changes = sorted({e["t_ms"] for e in evidence["events"] if e["kind"] in ("screen_change", "window_change")})
+    gaps = [(b["start_ms"] - a["end_ms"], (a["end_ms"] + b["start_ms"]) // 2) for a, b in zip(utts, utts[1:]) if b["start_ms"] - a["end_ms"] >= 1000]
+    cuts = [0]
+    while dur - cuts[-1] > lo * 3 // 2:
+        a, b = cuts[-1] + lo, min(cuts[-1] + hi, dur - lo // 2)
+        c = next((t for t in changes if a <= t <= b), None)
+        if c is None:
+            c = max(((g, m) for g, m in gaps if a <= m <= b), default=(0, b))[1]
+        cuts.append(c)
+    out = []
+    for s, e in zip(cuts, [*cuts[1:], dur]):
+        seen = sorted(((min(e, x["end_ms"]) - max(s, x["start_ms"]), x) for x in evidence["screens"] if x.get("frame") and x["start_ms"] < e and x["end_ms"] > s),
+                      key=lambda p: -p[0])
+        main = seen[0][1] if seen else max((x for x in evidence["screens"] if x.get("frame") and x["start_ms"] < s), key=lambda x: x["start_ms"], default=None)
+        more = sorted((x for o, x in seen[1:] if o >= max(2500, (e - s) * 0.12)), key=lambda x: x["start_ms"])[:3]
+        out.append({
+            "start": s, "end": e, "main": main, "more": more,
+            "utts": [u for u in utts if s <= u["start_ms"] < e],
+            "events": [x for x in evidence["events"] if s <= x["t_ms"] < e],
+            "checks": [c for c in evidence.get("checks", []) if s <= c["t_ms"] < e],
+        })
+    return out
+
+
 CSS = """
-*{box-sizing:border-box} body{margin:0;font:14px/1.45 -apple-system,Inter,sans-serif;background:#0f1115;color:#e5e7eb}
-header{padding:14px 20px;border-bottom:1px solid #262a33} header h1{margin:0 0 4px;font-size:18px} header p{margin:0;color:#9ca3af}
-main{display:grid;grid-template-columns:minmax(420px,46%) 1fr;height:calc(100vh - 70px)}
-#left{padding:14px;border-right:1px solid #262a33;overflow:auto} video{width:100%;border-radius:8px;background:#000}
-#screens{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px} .scr{width:150px;cursor:pointer;color:#9ca3af;font-size:12px}
-.scr img{width:150px;border-radius:4px;border:2px solid transparent;display:block} .scr.on img{border-color:#22c55e}
-#feed{overflow:auto;padding:8px 14px 80px} .row{display:grid;grid-template-columns:64px 1fr;gap:10px;padding:8px;border-radius:8px;cursor:pointer}
-.row:hover{background:#171a21} .row.on{background:#1e293b} .t{color:#60a5fa;font-variant-numeric:tabular-nums}
-.speech .who{color:#f59e0b;font-weight:600;margin-right:6px} .speech .txt{color:#f3f4f6}
-.ev{margin:2px 0} .b{display:inline-block;font-size:11px;font-weight:700;padding:1px 6px;border-radius:4px;margin-right:6px;background:#374151}
-.b.appear{background:#065f46} .b.visual_change{background:#6d28d9} .b.click,.b.point{background:#0e7490} .b.flash{background:#b91c1c} .b.disappear{background:#4b5563} .b.text_change{background:#92400e}
-.b.screen_change,.b.window_change{background:#1d4ed8} .id{color:#6b7280;font-size:11px;margin-left:6px}
-.crops{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px} .crops img{max-height:90px;max-width:360px;border-radius:4px;border:1px solid #374151}
-.gone{color:#9ca3af;font-size:12px} .key img{max-width:260px;border-radius:4px;margin-top:6px;border:1px solid #374151}
-label{color:#9ca3af;font-size:12px} .link{color:#a5b4fc;font-size:12px;margin-top:2px}
-#extra h3{font-size:13px;margin:16px 0 6px;color:#e5e7eb} #extra div{font-size:12px;color:#9ca3af;cursor:pointer} #extra .diff{color:#fca5a5}
+*{box-sizing:border-box} html,body{height:100%} body{margin:0;font:14px/1.5 -apple-system,Inter,sans-serif;background:#0f1115;color:#e5e7eb;display:flex;flex-direction:column}
+header{padding:12px 20px 8px;border-bottom:1px solid #262a33;display:flex;flex-wrap:wrap;gap:6px 18px;align-items:baseline}
+header h1{margin:0;font-size:18px} header .meta{color:#9ca3af;font-size:12px} header .opts{margin-left:auto;display:flex;gap:14px}
+label{color:#9ca3af;font-size:12px;cursor:pointer;user-select:none}
+#ov{padding:8px 20px 10px;border-bottom:1px solid #262a33;display:grid;grid-template-columns:110px 1fr;gap:3px 10px;font-size:11px;color:#9ca3af}
+#ov .lane{position:relative;height:14px;background:#171a21;border-radius:3px;cursor:pointer}
+#ov .lane i{position:absolute;top:0;bottom:0;border-radius:2px} #ov .lane i.tick{width:2px;background:#93c5fd}
+#ov .lane i.seg{border-right:1px solid #0f1115} #ov .lane i.seg:nth-child(odd){background:#334155} #ov .lane i.seg:nth-child(even){background:#475569}
+#ov .lane i.seg.on{background:#2563eb} #ov .lane i.live{background:repeating-linear-gradient(45deg,#4b5563 0 4px,#1f2937 4px 8px)}
+#ov .lane i.click{width:2px;background:#22d3ee} #ov .play{position:absolute;top:-2px;bottom:-2px;width:2px;background:#ef4444;pointer-events:none}
+main{flex:1;min-height:0;display:grid;grid-template-columns:minmax(340px,32%) 1fr}
+#side{padding:14px;border-right:1px solid #262a33;display:flex;flex-direction:column;min-height:0} video{width:100%;border-radius:8px;background:#000;flex:none}
+#legend{margin:10px 0 0;font-size:12px;color:#9ca3af;flex:none;max-height:40%;overflow:auto} #legend div{margin:2px 0} #legend summary{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:#6b7280}
+#toc{flex:1;min-height:0;overflow:auto;margin-top:10px;border-top:1px solid #262a33} .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px}
+#toc h3,#legend h3{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:#6b7280;margin:14px 0 6px}
+#toc a{display:grid;grid-template-columns:44px 1fr;gap:6px;padding:3px 6px;border-radius:5px;color:#cbd5e1;text-decoration:none;font-size:12px;cursor:pointer}
+#toc a:hover{background:#171a21} #toc a.on{background:#1e293b;color:#fff} #toc a span{color:#60a5fa;font-variant-numeric:tabular-nums}
+#blocks{overflow:auto;padding:0 18px 80vh}
+.cols{position:sticky;top:0;z-index:2;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:22px;padding:10px 0 6px;background:#0f1115;border-bottom:1px solid #262a33;
+ font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:#6b7280}
+.blk{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:6px 22px;padding:14px 0 16px;border-bottom:1px solid #1f2430;scroll-margin-top:34px}
+.blk.on .bh{color:#fff} .blk.on .bh b{background:#2563eb}
+body.mute .said,body.mute .cols>div:first-child{display:none} body.mute .blk,body.mute .cols{grid-template-columns:minmax(0,1fr)} body.mute .seen>.shot{max-width:900px}
+.bh{grid-column:1/-1;display:flex;gap:10px;align-items:baseline;color:#9ca3af;font-size:12px;cursor:pointer}
+.bh b{font-variant-numeric:tabular-nums;color:#e5e7eb;background:#1e293b;padding:1px 8px;border-radius:5px;font-weight:600}
+.said p{margin:0 0 8px} .said .u{cursor:pointer;border-radius:4px;padding:1px 0} .said .u:hover{background:#1f2430} .said .u.on{background:#1e3a5f;color:#fff}
+.said .who{font-weight:600;margin-right:6px;font-size:12px} .said .tt{color:#6b7280;font-size:11px;margin-right:6px;font-variant-numeric:tabular-nums}
+.quiet{color:#4b5563;font-style:italic;font-size:12px}
+.shot{position:relative;overflow:hidden;border-radius:6px;border:1px solid #374151;cursor:pointer;background:#000} .shot img{display:block;width:100%}
+.shot.cut img{position:absolute;max-width:none}
+.thumbs{display:flex;gap:6px;margin-top:6px} .thumbs>div{flex:1;min-width:0;font-size:11px;color:#6b7280;cursor:pointer}
+.check{background:#3f1d1d;border:1px solid #7f1d1d;color:#fecaca;border-radius:6px;padding:4px 8px;margin:0 0 6px;font-size:12px;cursor:pointer}
+.chips{margin-top:6px;display:flex;flex-wrap:wrap;gap:4px} .chip{font-size:11px;padding:0 6px;border-radius:9px;background:#1f2937;color:#9ca3af}
+details{margin-top:6px} summary{font-size:12px;color:#9ca3af;cursor:pointer}
+.ev{display:grid;grid-template-columns:44px auto;gap:6px;font-size:12px;padding:2px 4px;border-radius:4px;cursor:pointer;align-items:baseline} .ev:hover{background:#171a21}
+.ev .tt{color:#60a5fa;font-variant-numeric:tabular-nums} .ev.minor{color:#6b7280} body:not(.all) .ev.minor{display:none}
+.ev .crops{grid-column:2;display:flex;flex-wrap:wrap;gap:4px} .ev .crops img{max-height:70px;max-width:280px;border-radius:3px;border:1px solid #374151}
+.b{display:inline-block;font-size:10px;font-weight:700;padding:0 5px;border-radius:4px;margin-right:6px;background:#374151;color:#e5e7eb}
+.b.appear{background:#065f46} .b.visual_change{background:#4c1d95} .b.click,.b.point{background:#0e7490} .b.flash{background:#b91c1c} .b.disappear{background:#374151}
+.b.text_change{background:#92400e} .b.screen_change,.b.window_change{background:#1d4ed8} .b.type,.b.key{background:#9d174d}
 """
 
 JS = """
-const v=document.querySelector('video'),rows=[...document.querySelectorAll('[data-t]')],scr=[...document.querySelectorAll('.scr')];
-const auto=document.getElementById('auto');
-document.addEventListener('click',e=>{const r=e.target.closest('[data-t]');if(r){v.currentTime=r.dataset.t/1000;v.play();}});
-v.addEventListener('timeupdate',()=>{const t=v.currentTime*1000;let cur=null;
- for(const r of rows){if(r.classList.contains('row')&&+r.dataset.t<=t)cur=r;}
- rows.forEach(r=>r.classList.toggle('on',r===cur));
- scr.forEach(s=>s.classList.toggle('on',+s.dataset.t<=t&&t<+s.dataset.end));
- if(cur&&auto.checked)cur.scrollIntoView({block:'center',behavior:'smooth'});});
+const v=document.querySelector('video'),auto=document.getElementById('auto'),dur=+document.body.dataset.dur;
+const blk=[...document.querySelectorAll('section.blk')],us=[...document.querySelectorAll('.said .u')],toc=[...document.querySelectorAll('#toc a')],
+ lane=[...document.querySelectorAll('#ov i.seg')],play=[...document.querySelectorAll('#ov .play')];
+document.getElementById('all').addEventListener('change',e=>document.body.classList.toggle('all',e.target.checked));
+document.getElementById('open').addEventListener('change',e=>document.querySelectorAll('.seen details').forEach(d=>d.open=e.target.checked));
+document.addEventListener('click',e=>{if(e.target.closest('summary,label,input,video'))return;
+ const l=e.target.closest('.lane');if(l){const r=l.getBoundingClientRect();v.currentTime=(e.clientX-r.left)/r.width*dur/1000;v.play();return;}
+ const r=e.target.closest('[data-t]');if(r){v.currentTime=r.dataset.t/1000;v.play();}});
+let lastU=null,lastB=null,tgt=null,jump=true,fAt=0;
+const box=document.getElementById('blocks');
+const last=(xs,t)=>{let c=null;for(const x of xs){if(+x.dataset.t<=t)c=x;else break;}return c;};
+const away=x=>{const r=x.getBoundingClientRect(),q=box.getBoundingClientRect();return r.bottom<q.top+40||r.top>q.bottom-40;};
+const follow=()=>{if(!auto.checked||!tgt)return;tgt.scrollIntoView({block:tgt.classList.contains('u')?'center':'start',behavior:jump?'auto':'smooth'});jump=false;fAt=performance.now();};
+v.addEventListener('seeking',()=>{jump=true;});
+// lazy images above the target grow as they load and push it away; put it back while the jump is fresh
+box.addEventListener('load',e=>{if(e.target.tagName==='IMG'&&tgt&&performance.now()-fAt<4000&&away(tgt)){jump=true;follow();}},true);
+v.addEventListener('timeupdate',()=>{const t=v.currentTime*1000;play.forEach(p=>p.style.left=(t/dur*100)+'%');
+ const b=last(blk,t),i=blk.indexOf(b),u=last(us,t),uo=u&&t<+u.dataset.end+1500?u:null;
+ blk.forEach((x,k)=>x.classList.toggle('on',k===i));toc.forEach((x,k)=>x.classList.toggle('on',k===i));lane.forEach((x,k)=>x.classList.toggle('on',k===i));
+ us.forEach(x=>x.classList.toggle('on',x===uo));
+ if(b&&b!==lastB){toc[i].scrollIntoView({block:'nearest'});if(!uo){tgt=b;follow();}}
+ if(uo&&uo!==lastU){tgt=uo;follow();}
+ lastB=b;lastU=uo||lastU;});
 """
 
 
 def render_html(evidence: dict, title: str, video_src: str) -> str:
     esc = html.escape
     v = evidence["video"]
-    feed = []
+    dur = max(1, v["duration_ms"])
+    reg = {r["id"]: r["bbox"] for r in evidence.get("regions", [])}
+    meeting = "people" in reg
+    screen = reg.get("screen") if meeting else None
+    voices = [s["id"] for s in evidence["speech"].get("speakers", []) if "seconds" in s]
+    for u in evidence["speech"]["utterances"]:
+        for w in [u["speaker"], *(p["voice"] or "unknown" for p in u.get("parts", []))]:
+            if w not in voices:
+                voices.append(w)
+    color = {w: PALETTE[i % len(PALETTE)] for i, w in enumerate(voices)}
+    pct = lambda ms: f"{ms / dur * 100:.3f}%"  # noqa: E731
     by_utt: dict[str, list[dict]] = {}
     for ln in evidence.get("links", []):
         by_utt.setdefault(ln["utterance"], []).append(ln)
-    for r in rows(evidence):
-        if r["kind"] == "speech":
-            lk = "".join(f'<div class="link">↳ {esc(pt["voice"] or "unknown")} from {ts(pt["start_ms"])}: {esc(pt["text"])}</div>' for pt in r["parts"])
-            lk += "".join(f'<div class="link">{esc(link_text(ln))}</div>' for ln in by_utt.get(r["ids"][0], []))
-            feed.append(f'<div class="row speech" data-t="{r["t"]}"><div class="t">{ts(r["t"])}</div><div><span class="who">{esc(r["who"])}</span><span class="txt">{esc(r["text"])}</span><span class="id">{r["ids"][0]}</span>{lk}</div></div>')
-            continue
-        evs = r["events"]
-        gone = [e for e in evs if e["kind"] == "disappear"]
-        parts = []
+    bl = blocks(evidence)
+    common = common_lines(evidence)
+    hl = lambda s: headline(s, common)  # noqa: E731
+
+    def who(w: str) -> str:
+        return f'<span class="who" style="color:{color.get(w, "#9ca3af")}">{esc(w)}</span>'
+
+    def said(b: dict) -> str:
+        """One paragraph per turn: utterances of one voice in a row, less than 3 s apart; each stays clickable."""
+        turns: list[list[dict]] = []
+        for u in b["utts"]:
+            if turns and not u.get("parts") and not turns[-1][-1].get("parts") and u["speaker"] == turns[-1][-1]["speaker"] \
+                    and u["start_ms"] - turns[-1][-1]["end_ms"] < 3000:
+                turns[-1].append(u)
+            else:
+                turns.append([u])
+        out = []
+        for turn in turns:
+            spans = []
+            for u in turn:
+                tip = "\n".join([u["id"] + " · " + label(u), *(link_text(ln) for ln in by_utt.get(u["id"], []) if ln["target"])])
+                pieces = u.get("parts") or [{"voice": u["speaker"], "text": u["text"]}]
+                body = " ".join((who(p["voice"] or "unknown") if len(pieces) > 1 else "") + esc(p["text"]) for p in pieces)
+                spans.append(f'<span class="u" data-t="{u["start_ms"]}" data-end="{u["end_ms"]}" title="{esc(tip)}">{body}</span>')
+            first = turn[0]
+            head = "" if first.get("parts") else who(first["speaker"])
+            out.append(f'<p><span class="tt">{clock(first["start_ms"])}</span>{head}{" ".join(spans)}</p>')
+        return "".join(out) or '<div class="quiet">nothing said</div>'
+
+    def event_rows(evs: list[dict]) -> str:
+        rows_, gone = [], {}
         for e in evs:
             if e["kind"] == "disappear":
+                gone.setdefault(e["t_ms"], []).append(e)
                 continue
             flash = e["kind"] == "appear" and e.get("end_ms") and e["end_ms"] - e["t_ms"] < SHORT_MS
             cls = "flash" if flash else e["kind"]
-            parts.append(f'<div class="ev"><span class="b {cls}">{"FLASHED" if flash else LABEL[e["kind"]]}</span>{esc(describe(e).split(": ", 1)[-1])}<span class="id">{e["id"]}</span></div>')
-        if gone:
-            parts.append(f'<div class="ev gone"><span class="b disappear">DISAPPEARED</span>{esc(", ".join((e.get("text") or "") for e in gone[:10]))}{" …" if len(gone) > 10 else ""}</div>')
-        imgs = ([e["moment"] for e in evs if e.get("moment")] + [e["crop"] for e in evs if e.get("crop") and not e.get("moment") and e["kind"] != "disappear"])[:6]
-        crop_html = f'<div class="crops">{"".join(f"<img src=\"{esc(i)}\" loading=lazy>" for i in imgs)}</div>' if imgs else ""
-        key = f'<div class="key"><img src="{esc(r["frame"])}" loading=lazy></div>' if r["frame"] and any(e["kind"] == "screen_change" for e in evs) else ""
-        feed.append(f'<div class="row" data-t="{r["t"]}"><div class="t">{ts(r["t"])}</div><div>{"".join(parts)}{crop_html}{key}</div></div>')
-    strip = "".join(
-        f'<div class="scr" data-t="{s["start_ms"]}" data-end="{s["end_ms"]}"><img src="{esc(s["frame"])}" loading=lazy>{s["id"]} · {ts(s["start_ms"])}-{ts(s["end_ms"])}</div>'
-        for s in evidence["screens"]
-        if s.get("frame")
+            minor = "" if e["kind"] in IMPORTANT else " minor"
+            img = e.get("moment") or (e.get("crop") if not minor else None)
+            crops_ = f'<div class="crops"><img src="{esc(img)}" loading=lazy></div>' if img else ""
+            rows_.append((e["t_ms"], f'<div class="ev{minor}" data-t="{e["t_ms"]}" title="{e["id"]}"><span class="tt">{clock(e["t_ms"])}</span>'
+                                     f'<span><span class="b {cls}">{"FLASHED" if flash else LABEL[e["kind"]]}</span>{esc(body_of(e)[:300])}</span>{crops_}</div>'))
+        for t, g in gone.items():
+            names = ", ".join((e.get("text") or "").strip() for e in g[:10]) + (" …" if len(g) > 10 else "")
+            rows_.append((t, f'<div class="ev minor" data-t="{t}"><span class="tt">{clock(t)}</span><span><span class="b disappear">DISAPPEARED</span>{esc(names)}</span></div>'))
+        return "".join(r for _, r in sorted(rows_, key=lambda p: p[0]))
+
+    def shot(frame: str, t: int, tip: str = "") -> str:
+        """The frame cut to the shared screen of a meeting recording (the tiles are not what people look at)."""
+        img = f'<img src="{esc(frame)}" loading=lazy>'
+        if not screen:
+            return f'<div class="shot" data-t="{t}" title="{esc(tip)}">{img}</div>'
+        x, y, w, h = screen
+        style = f"width:{v['width'] / w * 100:.2f}%;left:{-x / w * 100:.2f}%;top:{-y / h * 100:.2f}%"
+        return f'<div class="shot cut" style="aspect-ratio:{w}/{h}" data-t="{t}" title="{esc(tip)}">{img.replace("<img ", f'<img style="{style}" ')}</div>'
+
+    def body_of(e: dict) -> str:
+        """The description without its leading label, which the badge already shows."""
+        d = describe(e)
+        for lab in sorted({LABEL[e["kind"]], "FLASHED"}, key=len, reverse=True):
+            if d.startswith(lab):
+                return d[len(lab):].lstrip(" :") or d
+        return d
+
+    def seen(b: dict) -> str:
+        out = "".join(f'<div class="check" data-t="{c["t_ms"]}">{clock(c["t_ms"])} · <b>{CHECK[c["kind"]]}</b> {esc(c["text"])}</div>' for c in b["checks"])
+        m = b["main"]
+        if m:
+            if m["end_ms"] <= b["start"]:
+                out += f'<div class="quiet">no stable screen here; the last one, from {clock(m["start_ms"])}:</div>'
+            out += shot(m["frame"], max(b["start"], m["start_ms"]), f'{m["id"]} · {clock(m["start_ms"])}-{clock(m["end_ms"])}')
+        if b["more"]:
+            out += '<div class="thumbs">' + "".join(
+                f'<div>{shot(x["frame"], x["start_ms"], x["id"])}{clock(x["start_ms"])}</div>' for x in b["more"]) + "</div>"
+        evs = b["events"]
+        if evs:
+            counts: dict[str, int] = {}
+            for e in evs:
+                if e["kind"] in IMPORTANT:
+                    counts[LABEL[e["kind"]].lower()] = counts.get(LABEL[e["kind"]].lower(), 0) + 1
+            minor = sum(e["kind"] not in IMPORTANT for e in evs)
+            chips = "".join(f'<span class="chip">{n} {esc(k)}</span>' for k, n in counts.items()) + (f'<span class="chip">{minor} minor</span>' if minor else "")
+            out += f'<details{"" if meeting else " open"}><summary>{len(evs)} screen events</summary><div class="chips">{chips}</div>{event_rows(evs)}</details>'
+        return out or '<div class="quiet">no screen</div>'
+
+    blocks_html = "".join(
+        f'<section class="blk" data-t="{b["start"]}"><div class="bh" data-t="{b["start"]}"><b>{clock(b["start"])}-{clock(b["end"])}</b>{esc(hl(b["main"]))}</div>'
+        f'<div class="said">{said(b)}</div><div class="seen">{seen(b)}</div></section>'
+        for b in bl
     )
-    extra = ""
-    if voices := summary(evidence):
-        extra += "<h3>Voices</h3>" + "".join(f"<div>{esc(v)}</div>" for v in voices)
-    if evidence.get("checks"):
-        extra += "<h3>Cross-checks</h3>" + "".join(f'<div class="sl" data-t="{c["t_ms"]}">{ts(c["t_ms"])} · <b>{CHECK[c["kind"]]}</b> {esc(c["text"])}</div>' for c in evidence["checks"])
+    toc = "".join(f'<a data-t="{b["start"]}"><span>{clock(b["start"])}</span>{esc(hl(b["main"]) or "-")}</a>' for b in bl)
+
+    lanes = []
+    for w in voices:
+        bars = "".join(
+            f'<i style="left:{pct(p["start_ms"])};width:{pct(max(300, p["end_ms"] - p["start_ms"]))};background:{color[w]}"></i>'
+            for u in evidence["speech"]["utterances"]
+            for p in (u.get("parts") or [{"voice": u["speaker"], "start_ms": u["start_ms"], "end_ms": u["end_ms"]}])
+            if (p["voice"] or "unknown") == w
+        )
+        lanes.append((w, bars))
+    lanes.append(("screen blocks", "".join(f'<i class="seg" style="left:{pct(b["start"])};width:{pct(b["end"] - b["start"])}" title="{esc(hl(b["main"]))}"></i>' for b in bl)))
+    acts = [e for e in evidence["events"] if e["kind"] in ("click", "type", "key", "drag")]
+    if acts:
+        lanes.append(("clicks, keys", "".join(f'<i class="click" style="left:{pct(e["t_ms"])}"></i>' for e in acts)))
+    if spans := live_spans(evidence):
+        lanes.append(("live video, not read", "".join(f'<i class="live" style="left:{pct(a)};width:{pct(b - a)}"></i>' for a, b, _ in spans)))
+    ov = "".join(f'<div>{esc(n)}</div><div class="lane">{bars}<div class="play"></div></div>' for n, bars in lanes)
+
+    legend = "".join(f'<div><span class="dot" style="background:{color.get(s.split(":")[0], "#9ca3af")}"></span>{esc(s)}</div>' for s in summary(evidence))
+    notes = "".join(f"<div>{esc(x)}</div>" for x in [*input_line(evidence), *regions_line(evidence)])
     if evidence.get("slides"):
-        extra += "<h3>Slides on screen</h3>" + "".join(f'<div class="sl" data-t="{sl["start_ms"]}">{ts(sl["start_ms"])}-{ts(sl["end_ms"])} · slide {sl["index"]}: {esc(sl["title"])}</div>' for sl in evidence["slides"])
+        notes += "<h3>Slides on screen</h3>" + "".join(f'<div data-t="{sl["start_ms"]}">{clock(sl["start_ms"])}-{clock(sl["end_ms"])} · slide {sl["index"]}: {esc(sl["title"])}</div>' for sl in evidence["slides"])
     for a in evidence.get("attachments") or []:
-        extra += f'<h3>{esc(a["file"])}</h3>'
-        extra += "".join(f'<div class="diff">Slide {d["index"]} differs. On screen, not in the file: {esc(", ".join(d["not_in_file"]) or "-")}. In the file, not on screen: {esc(", ".join(d["not_on_screen"]) or "-")}.</div>' for d in a["differs_from_screen"]) or "<div>Says the same as the slides that were shown.</div>"
-    meta = f"{v['width']}×{v['height']} · {v['duration_ms'] / 1000:.1f} s · states {len(evidence['screens'])} · events {len(evidence['events'])} · utterances {len(evidence['speech']['utterances'])}"
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{esc(title)}</title><style>{CSS}</style></head><body>
-<header><h1>{esc(title)}</h1><p>{meta} · <label><input type="checkbox" id="auto" checked> follow the video</label></p></header>
-<main><div id="left"><video src="{esc(video_src)}" controls></video><div id="screens">{strip}</div><div id="extra">{extra}</div></div><div id="feed">{"".join(feed)}</div></main>
+        notes += f'<h3>{esc(a["file"])}</h3>' + ("".join(
+            f'<div>Slide {d["index"]} differs. On screen, not in the file: {esc(", ".join(d["not_in_file"]) or "-")}. In the file, not on screen: {esc(", ".join(d["not_on_screen"]) or "-")}.</div>'
+            for d in a["differs_from_screen"]) or "<div>Says the same as the slides that were shown.</div>")
+    meta = (f"{v['width']}×{v['height']} · {clock(v['duration_ms'])} · {len(bl)} blocks · states {len(evidence['screens'])} · "
+            f"events {len(evidence['events'])} · utterances {len(evidence['speech']['utterances'])}")
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{esc(title)}</title><style>{CSS}</style></head><body data-dur="{dur}"{"" if evidence["speech"]["utterances"] else ' class="mute"'}>
+<header><h1>{esc(title)}</h1><span class="meta">{meta}</span><span class="opts"><label><input type="checkbox" id="auto" checked> follow the video</label>
+<label><input type="checkbox" id="open"{"" if meeting else " checked"}> open screen events</label><label><input type="checkbox" id="all"> show small changes (colour, hover, flicker)</label></span></header>
+<div id="ov">{ov}</div>
+<main><div id="side"><video src="{esc(video_src)}" controls></video><details id="legend"><summary>Voices and notes</summary>{legend or "<div>no speech</div>"}{notes}</details><div id="toc"><h3>Blocks</h3>{toc}</div></div>
+<div id="blocks"><div class="cols"><div>Said</div><div>On screen</div></div>{blocks_html}</div></main>
 <script>{JS}</script><script type="application/json" id="evidence">{json.dumps(evidence, ensure_ascii=False).replace("</", "<\\/")}</script></body></html>
 """

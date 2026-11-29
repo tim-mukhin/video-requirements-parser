@@ -322,8 +322,11 @@ def sprites(video, samples: list[np.ndarray], region) -> tuple[list[dict], float
 
 
 class Tracker:
-    def __init__(self, templates: list[dict], scale: float, frame_h: int):
+    def __init__(self, templates: list[dict], scale: float, frame_h: int, region=None):
+        """region - x, y, w, h of the screen the cursor lives on; an arrow-like shape outside it (a participant tile of
+        a meeting recording) is never taken for the cursor."""
         self.sprites = templates
+        self.area = region and (region[0], region[1], region[0] + region[2], region[1] + region[3])
         self.scale = scale
         self.near = round(NEAR * frame_h / 1080)
         self.pos: tuple[int, int] | None = None
@@ -338,6 +341,9 @@ class Tracker:
         return p[0] - r, p[1] - r, p[0] + r, p[1] + round(36 * self.scale)
 
     def find(self, gray: np.ndarray, roi=None) -> tuple[int, int] | None:
+        if self.area:
+            a = self.area
+            roi = a if roi is None else (max(roi[0], a[0]), max(roi[1], a[1]), min(roi[2], a[2]), min(roi[3], a[3]))
         best = None
         for s in self.sprites:
             sc, x, y = fit(gray, s, roi)

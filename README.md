@@ -199,7 +199,11 @@ out/<lang>/<id>/parsed/
                     claims the video does not show
   evidence.json     everything together, format in parse/vrp/format.py
   timeline.md       timeline for an agent: cross-checks first, then time, event, id, evidence frame
-  timeline.html     the same with the video, a screen-state strip and cut-outs
+  timeline.html     for people, next to the video: the recording cut into blocks (at screen changes or speech
+                    pauses), each with what was said on the left and the screen at that time on the right (frame,
+                    cut to the shared screen in meetings, and its events folded); lanes per voice, blocks, clicks;
+                    follows the video. Small changes (colour, hover, flicker) are hidden until asked for.
+                    Open it as a file; served over HTTP, seeking needs Range requests (npx http-server, not python -m http.server)
 ```
 
 ```sh
@@ -268,12 +272,20 @@ What was seen stays apart from what was inferred: every event has a source (`ocr
 `model`) and evidence frames. What the passes do:
 
 - **regions** - in a meeting recording the shared screen is found as the largest area that is not the dark, unchanging
-  meeting window; only that area is scanned and read, the people tiles are left out;
+  meeting window; only that area is scanned and read, the people tiles (the side with the most content left) are left
+  out. A shared screen with a dark edge of its own (the presenter's taskbar) still counts once a few sparse rows or
+  columns at its edges are trimmed off;
+- **live areas** - a presenter may keep a meeting window with live video on top of the shared screen. A cell of the
+  screen that changes in 5 of the last 6 seconds, while the rest stands still, is live; a second where a tenth of the
+  screen changed (a slow scroll) does not count, and fewer than 4 live cells together are hover or a spinner, not a
+  tile. Live areas are left out of the comparison, their text and events are dropped, and `timeline.md` says when and
+  where (`evidence.live`). Only in meeting recordings: in a bug recording a part that keeps changing may be the bug;
 - **cursor** - its sprites are learnt from the video itself: where only a small area moves over three frames, the
   middle frame shows the cursor; cut-outs are grouped by shape and the pixels that stay the same over many backgrounds
   become a template per shape (arrow, hand, I-beam), so any theme, size and recorder works, a 10 px arrow too. The
   drawn arrow template (scale and polarity once per video) stays for the generated videos; portrait (phone) videos
-  learn nothing. The cursor is followed near its last place and where the frame moved, and its shape goes into the
+  learn nothing. The cursor is looked for only inside the screen region (an arrow-like shape in a participant tile is
+  not it), followed near its last place and where the frame moved, and its shape goes into the
   track, clicks and hovers ("hand cursor" over a link); its area is left out of frame comparison, so small changes (a
   status turning into a check mark) split the screen state and cursor moves do not;
 - **screen states** - a change scanner over every frame at half size, plus a comparison with the state's key frame for
