@@ -220,8 +220,8 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r pypro
 Nothing in the parser needs macOS. Text is read by RapidOCR (PaddleOCR models on ONNX Runtime) everywhere, speech by
 faster-whisper (the same large-v3-turbo) off the Mac, pdf text by pypdfium2. On a Mac `--ocr vision` (Apple Vision) and
 mlx-whisper stay available; `VRP_OCR=rapidocr|vision`, `VRP_ASR=mlx|faster-whisper` and `VRP_ASR_DEVICE=cpu|cuda`
-set the same from the environment. No ffmpeg binary is needed: OpenCV's wheel decodes the video, PyAV inside
-faster-whisper the audio (mlx-whisper on a Mac still calls `ffmpeg`).
+set the same from the environment. No ffmpeg binary is needed: OpenCV's wheel decodes the video, PyAV the audio
+for both speech engines.
 
 Windows (PowerShell), Python 3.12:
 

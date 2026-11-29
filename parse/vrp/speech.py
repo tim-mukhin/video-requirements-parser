@@ -7,7 +7,6 @@ probability or far too many words for the segment length.
 """
 import os
 import platform
-import subprocess
 import sys
 from pathlib import Path
 
@@ -29,9 +28,7 @@ def hallucinated(seg: dict) -> bool:
 def _mlx(video: Path, work: Path, lang: str | None) -> list[dict]:
     import mlx_whisper
 
-    wav = work / "audio.wav"
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(video), "-ac", "1", "-ar", "16000", str(wav)], check=True)
-    r = mlx_whisper.transcribe(str(wav), path_or_hf_repo=MODEL["mlx"], language=lang, word_timestamps=True, condition_on_previous_text=False, temperature=0.0)
+    r = mlx_whisper.transcribe(_audio(video), path_or_hf_repo=MODEL["mlx"], language=lang, word_timestamps=True, condition_on_previous_text=False, temperature=0.0)
     return r["segments"]
 
 
