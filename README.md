@@ -221,7 +221,9 @@ Nothing in the parser needs macOS. Text is read by RapidOCR (PaddleOCR models on
 faster-whisper (the same large-v3-turbo) off the Mac, pdf text by pypdfium2. On a Mac `--ocr vision` (Apple Vision) and
 mlx-whisper stay available; `VRP_OCR=rapidocr|vision`, `VRP_ASR=mlx|faster-whisper` and `VRP_ASR_DEVICE=cpu|cuda`
 set the same from the environment. No ffmpeg binary is needed: OpenCV's wheel decodes the video, PyAV the audio
-for both speech engines.
+for both speech engines. `run.py` and `vrp` lower their own priority (niceness `VRP_NICE`, default 10; below normal
+on Windows), and the OCR workers, speech and agents inherit it, so a parse takes all the cores only while nothing
+else wants them; `VRP_NICE=0` keeps the normal priority.
 
 Windows (PowerShell), Python 3.12:
 

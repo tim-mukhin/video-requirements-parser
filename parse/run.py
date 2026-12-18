@@ -36,6 +36,7 @@ from vrp import speakers as speakers_pass
 from vrp import screen as screen_pass
 from vrp import speech as speech_pass
 from vrp import voices as voices_pass
+from vrp import yield_cpu
 from vrp.format import SCHEMA
 from vrp.timeline import crops, render_html, render_md
 
@@ -250,6 +251,7 @@ if __name__ == "__main__":
     ap.add_argument("--screen-lang", help="language of the text on the screen")
     ap.add_argument("--asr", choices=["mlx", "faster-whisper"], help="speech engine (default: VRP_ASR, mlx on Apple Silicon, else faster-whisper)")
     a = ap.parse_args()
+    yield_cpu()
     if a.ocr:
         ocr_engine.use(a.ocr)
     if a.asr:

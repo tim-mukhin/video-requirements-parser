@@ -27,7 +27,7 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vrp import ocr as ocr_engine  # noqa: E402
+from vrp import ocr as ocr_engine, yield_cpu  # noqa: E402
 from vrp.events import look as look_numbers, look_words  # noqa: E402
 from vrp.timeline import describe, ts  # noqa: E402
 
@@ -261,6 +261,7 @@ def main() -> None:
     fd.add_argument("--match", type=int, default=80, help="fuzzy match, 0-100")
     fd.add_argument("--limit", type=int, default=3000, help="frames at most")
     a = ap.parse_args()
+    yield_cpu()
     if a.cmd == "report":
         return cmd_report(a)
     work = a.work.resolve()
