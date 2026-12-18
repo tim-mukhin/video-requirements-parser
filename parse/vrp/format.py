@@ -195,6 +195,8 @@ class Check(TypedDict):
 class Speech(TypedDict):
     speakers: list[Speaker]
     utterances: list[Utterance]
+    no_audio: NotRequired[bool]  # the video has no audio track
+    silent: NotRequired[bool]  # the audio track is digital silence; not transcribed
 
 
 class Input(TypedDict):

@@ -42,7 +42,7 @@ from vrp.timeline import crops, render_html, render_md
 
 OUT = Path(__file__).resolve().parents[1] / "out"
 FILES = {"speech": "10-speech.json", "screens": "30-screens.json", "motion": "50-motion.json", "events": "60-events.json", "links": "70-links.json", "speakers": "80-speakers.json", "voices": "85-voices.json", "slides": "90-slides.json", "checks": "95-checks.json"}
-VERSIONS = {"speech": 2, "screens": 13, "motion": 2, "events": 33, "links": 4, "speakers": 2, "voices": 2, "slides": 2, "checks": 5}
+VERSIONS = {"speech": 3, "screens": 13, "motion": 2, "events": 33, "links": 4, "speakers": 2, "voices": 2, "slides": 2, "checks": 5}
 
 
 def sha(path: Path) -> str:

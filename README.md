@@ -185,7 +185,9 @@ tried and dropped: on a small cut the detector splits lines differently, and hal
 ```
 out/<lang>/<id>/parsed/
   run.json          video hash, pass versions, timings
-  10-speech.json    utterances and word timings (Whisper large-v3-turbo: mlx-whisper on a Mac, faster-whisper elsewhere)
+  10-speech.json    utterances and word timings (Whisper large-v3-turbo: mlx-whisper on a Mac, faster-whisper elsewhere);
+                    a silent track is not transcribed, and phrases Whisper invents on silence or a click ("Thank you.")
+                    are dropped by word probability, sound level and stock phrases with no speech around them
   30-screens.json   screen region, cursor track (position and shape), stable screen states: time, key frame, OCR text (RapidOCR or Vision)
   50-motion.json    every frame against the one before: areas that moved (dx, dy), areas that went back to a look
                     they had up to a second ago

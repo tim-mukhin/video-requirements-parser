@@ -204,6 +204,7 @@ def render_md(evidence: dict, title: str) -> str:
         "Time is from the start of the video. Square brackets hold event ids from evidence.json, then the evidence frame;"
         " \"moment\" is a strip of every frame around a short event, cropped to it and enlarged.",
         *(["The video has no audio track: nothing was said, every fact comes from the screen."] if evidence["speech"].get("no_audio") else []),
+        *(["The audio track is silent: nothing was said, every fact comes from the screen."] if evidence["speech"].get("silent") else []),
         *input_line(evidence),
         *regions_line(evidence),
         "",
