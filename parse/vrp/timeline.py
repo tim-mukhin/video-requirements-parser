@@ -205,6 +205,7 @@ def render_md(evidence: dict, title: str) -> str:
         " \"moment\" is a strip of every frame around a short event, cropped to it and enlarged.",
         *(["The video has no audio track: nothing was said, every fact comes from the screen."] if evidence["speech"].get("no_audio") else []),
         *(["The audio track is silent: nothing was said, every fact comes from the screen."] if evidence["speech"].get("silent") else []),
+        *(["No screen state: the picture never stood still (a camera filming a screen, or constant motion), so there is no screen text or events; look at the frames."] if not evidence["screens"] else []),
         *input_line(evidence),
         *regions_line(evidence),
         "",

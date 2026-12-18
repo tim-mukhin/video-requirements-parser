@@ -688,6 +688,8 @@ def diff(screens: list[dict]) -> list[dict]:
     global TOUCH
     TOUCH = touch_screen(screens, REGION, CURSOR_SCALE)
     events = []
+    if not screens:
+        return events
     screens = [off_cursor(s) for s in screens]
 
     def add(**e):

@@ -42,7 +42,7 @@ from vrp.timeline import crops, render_html, render_md
 
 OUT = Path(__file__).resolve().parents[1] / "out"
 FILES = {"speech": "10-speech.json", "screens": "30-screens.json", "motion": "50-motion.json", "events": "60-events.json", "links": "70-links.json", "speakers": "80-speakers.json", "voices": "85-voices.json", "slides": "90-slides.json", "checks": "95-checks.json"}
-VERSIONS = {"speech": 3, "screens": 13, "motion": 2, "events": 33, "links": 4, "speakers": 2, "voices": 2, "slides": 2, "checks": 5}
+VERSIONS = {"speech": 3, "screens": 13, "motion": 2, "events": 34, "links": 4, "speakers": 2, "voices": 2, "slides": 2, "checks": 5}
 
 
 def sha(path: Path) -> str:
@@ -179,6 +179,8 @@ def run(key: str, variant: str | None, force: set[str], no_speech: bool = False,
     mo = step("motion", passes["screens"]["key"], lambda: motion_pass.scan(steady(video, work), meta["regions"]["screen"], sc["cursor"], meta.get("cursor_scale"), work / "frames" / "transients"))
 
     def events():
+        if not sc["screens"]:  # nothing ever stood still: a camera filming a screen; its motion is the camera's
+            return []
         ev_pass.setup(work, meta, sc["cursor"])
         screen_events = ev_pass.diff(sc["screens"])
         cursor_events = ev_pass.cursor_events(sc["cursor"], meta.get("cursor_scale"), sc["screens"], screen_events, meta["duration_ms"])
