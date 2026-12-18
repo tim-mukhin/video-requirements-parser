@@ -27,7 +27,20 @@ _engines: dict = {}
 def _rapid(lang: str):
     if lang not in _engines:
         from rapidocr import RapidOCR
+        from rapidocr.inference_engine.onnxruntime import OrtInferSession
         from rapidocr.utils.typings import LangRec, ModelType, OCRVersion
+
+        # ONNX Runtime's threads spin while they wait for work: CPU time spent on nothing, taken from other parses
+        # running at the same time; the text read is the same
+        opts = OrtInferSession._init_sess_opts
+        if not getattr(opts, "_no_spin", False):
+            def no_spin(cfg, _opts=opts):
+                o = _opts(cfg)
+                o.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                o.add_session_config_entry("session.inter_op.allow_spinning", "0")
+                return o
+            no_spin._no_spin = True
+            OrtInferSession._init_sess_opts = staticmethod(no_spin)
 
         # max_side_len: a wide region enlarged for small text is not shrunk back before detection
         r = RapidOCR(params={"Global.log_level": "error", "Global.max_side_len": 4096, "Rec.ocr_version": OCRVersion.PPOCRV5, "Rec.lang_type": LangRec(REC[lang]), "Rec.model_type": ModelType.MOBILE, **({"EngineConfig.onnxruntime.intra_op_num_threads": THREADS} if THREADS else {})})
